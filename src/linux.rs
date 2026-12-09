@@ -5,13 +5,14 @@ use std::{
 };
 
 use socket2::SockRef;
+pub(super) use std::os::fd::AsFd as AsSocket;
 
 pub const MODULE: &str = "libc.so.6";
 pub const FUNCTION: &str = "socket";
 pub type Handle = RawFd;
 
-pub fn handle(socket: &impl AsRawFd) -> Handle {
-    socket.as_raw_fd()
+pub fn handle(socket: &impl AsSocket) -> Handle {
+    socket.as_fd().as_raw_fd()
 }
 
 pub fn is_ipv4_socket(domain: usize, kind: usize) -> bool {
@@ -31,11 +32,11 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn parse(args: &[String]) -> io::Result<(Self, Option<Ipv4Addr>)> {
+    pub fn parse(args: Vec<String>) -> io::Result<(Self, Option<Ipv4Addr>)> {
         let usage = "usage: frida-socket-demo [--mark NUMBER] [--device IFNAME] [--dns IPV4]";
         let mut settings = Self::default();
         let mut dns = None;
-        let mut args = args.iter();
+        let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(|| io::Error::other(usage))?;
             match flag.as_str() {
@@ -50,7 +51,7 @@ impl Settings {
                     if value.is_empty() || value.len() >= libc::IFNAMSIZ {
                         return Err(io::Error::other("invalid network interface name length"));
                     }
-                    settings.device = Some(value.clone());
+                    settings.device = Some(value);
                 }
                 "--dns" if dns.is_none() => dns = Some(value.parse().map_err(io::Error::other)?),
                 _ => return Err(io::Error::other(usage)),
@@ -76,10 +77,8 @@ impl Settings {
         Ok(())
     }
 
-    pub fn verify(&self, fd: Handle) -> io::Result<String> {
-        // The TCP or UDP owner in main is still alive during readback.
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let socket = SockRef::from(&fd);
+    pub fn verify(&self, socket: &impl AsSocket) -> io::Result<String> {
+        let socket = SockRef::from(socket);
         let mark = socket.mark()?;
         let device = socket.device()?;
         let readback = format!(

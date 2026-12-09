@@ -1,3 +1,4 @@
+pub(super) use std::os::windows::io::AsSocket;
 use std::{io, net::Ipv4Addr, os::windows::io::AsRawSocket};
 
 use windows_sys::Win32::Networking::WinSock::{
@@ -8,8 +9,8 @@ pub const MODULE: &str = "ws2_32.dll";
 pub const FUNCTION: &str = "WSASocketW";
 pub type Handle = usize;
 
-pub fn handle(socket: &impl AsRawSocket) -> Handle {
-    socket.as_raw_socket() as usize
+pub fn handle(socket: &impl AsSocket) -> Handle {
+    socket.as_socket().as_raw_socket() as usize
 }
 
 pub fn is_ipv4_socket(domain: usize, kind: usize) -> bool {
@@ -29,8 +30,8 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn parse(args: &[String]) -> io::Result<(Self, Option<Ipv4Addr>)> {
-        match args {
+    pub fn parse(args: Vec<String>) -> io::Result<(Self, Option<Ipv4Addr>)> {
+        match args.as_slice() {
             [] => Ok((Self { index: 0 }, None)),
             [index, peer] => Ok((
                 Self {
@@ -51,13 +52,13 @@ impl Settings {
         if rc == 0 { Ok(()) } else { Err(wsa_error()) }
     }
 
-    pub fn verify(&self, socket: Handle) -> io::Result<String> {
+    pub fn verify(&self, socket: &impl AsSocket) -> io::Result<String> {
         let mut bytes = [0; 4];
         let mut len = 4;
         // The handle is still owned by Tokio and the buffer is four writable bytes.
         if unsafe {
             getsockopt(
-                socket,
+                handle(socket),
                 IPPROTO_IP,
                 IP_UNICAST_IF,
                 bytes.as_mut_ptr(),
