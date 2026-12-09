@@ -7,4 +7,10 @@ publish = false
 [dependencies]
 frida-gum = { version = "0.17.2", features = ["auto-download", "invocation-listener"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

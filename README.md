@@ -1,8 +1,8 @@
 # socksapi-selfhook
 
-这个 Rust demo 在 Windows 进程内用 Frida Gum 拦截 `ws2_32.dll!WSASocketW`，给 Tokio 创建的 IPv4 TCP 和 UDP socket 设置出站接口。Tokio 自己创建 socket，调用方只需在 hook 中拿到 Winsock 返回的句柄。
+这个 Rust demo 用 Frida Gum 拦截本进程内 Tokio 创建 IPv4 TCP 和 UDP socket 的调用。Windows 通过 `IP_UNICAST_IF` 指定出站接口，Linux 通过 `SO_MARK` 参与策略路由，通过 `SO_BINDTODEVICE` 绑定网卡。两端都在联网前核对 hook 捕获的句柄，并从 Tokio 的 socket 读回选项。
 
-## 运行
+## Windows 运行方式
 
 实测平台为 Windows 11 x64。构建需要 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK 和供 bindgen 使用的 libclang。项目使用 `x86_64-pc-windows-msvc` 目标和静态 MSVC 运行库。`frida-gum` 首次构建时会下载原生 Gum devkit。
 
@@ -34,8 +34,40 @@ cargo run --locked -- $ifIndex $dns
 
 切回以太网后，两项查询再次成功。这次验证依据是 DNS 往返、源地址和接口切换对照，未在物理网卡上抓包。
 
-## Hook 的位置
+## Windows hook 的位置
 
-在 [src/main.rs](src/main.rs) 中，监听器在 `WSASocketW` 入口筛选 IPv4 流式和数据报 socket，在返回回调中调用 `setsockopt(IP_UNICAST_IF)`。接口索引按网络字节序写入，在测试主机上按主机字节序读回。
+[Windows 实现](src/windows.rs) 在 `WSASocketW` 入口筛选 IPv4 流式和数据报 socket，在返回回调中调用 `setsockopt(IP_UNICAST_IF)`。接口索引按网络字节序写入，在测试主机上按主机字节序读回。
 
 两个客户端 socket 创建后，程序卸下 hook，把捕获的句柄与 Tokio 的原始句柄逐一核对，并通过 `getsockopt` 验证设置，然后才调用 `connect` 和发送数据。本例的覆盖范围是本进程中经过该 Winsock 入口的调用，监听器按单线程顺序创建 socket 的场景编写。
+
+## Linux 运行方式
+
+[Linux 实现](src/linux.rs) 拦截当前进程的 `libc.so.6!socket`。返回回调对新建的 fd 设置选项，覆盖本例中 Tokio 在单线程运行时创建 socket 的路径。实测环境为 WSL2、AlmaLinux 10.1 x86_64（glibc）和 Linux 6.6.87.2。
+
+无参数运行 `cargo run --locked` 可做本机回显验证。指定 `--dns <IPv4>` 可用 TCP 和 UDP 查询该服务器 53 端口的 `example.com` A 记录。可独立添加以下选项。
+
+- `--mark <数值>` 设置 `SO_MARK`，接受十进制或带 `0x` 前缀的十六进制。设置 mark 需要 `CAP_NET_ADMIN`，Linux 5.17 起也接受 `CAP_NET_RAW`。[socket(7)](https://man7.org/linux/man-pages/man7/socket.7.html)
+- `--device <接口名>` 设置 `SO_BINDTODEVICE`。使用当前网络命名空间内的接口名。
+
+### 复现双链路实验
+
+构建需要 Rust、原生 C/C++ 工具链和 libclang，首次构建会下载 Gum devkit。实验脚本需要 Python 3.12+、iproute2，以及创建网络命名空间、veth 和抓包 socket 的权限。在项目根目录运行以下命令。
+
+```bash
+cargo build --locked --target-dir target
+host=$(rustc -vV | sed -n 's/^host: //p')
+sudo python3 tests/linux_routing.py "target/$host/debug/frida-socket-demo"
+```
+
+[实验脚本](tests/linux_routing.py) 将客户端与 DNS 服务端分别放进临时网络命名空间，用两对 veth 连接它们。主路由表优先选择 A，也有一条经 B 到同一目标的路由。表 100 选择 B。所有查询都访问同一地址。服务端用 `AF_PACKET` 捕获查询，通过 DNS 事务 ID 匹配本轮客户端，再核对实际入接口。
+
+| 客户端设置 | 策略规则 | 对端实收 TCP / UDP |
+| --- | --- | --- |
+| 默认 | 尚未添加 | A / A |
+| 仅 `--mark 0x42` | 尚未添加 | A / A |
+| 仅 `--mark 0x42` | `fwmark 0x42 lookup 100` | B / B |
+| 仅 `--device pathB`，mark 读回为 0 | 同上 | B / B |
+| `--mark 0x42 --device pathB` | 同上 | B / B |
+| 恢复默认，两个选项均省略 | 同上 | A / A |
+
+六组 TCP 和 UDP 查询都收到有效 DNS 响应。客户端退出后，实验创建的命名空间、路由和接口随脚本结束释放。

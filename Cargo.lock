@@ -246,6 +246,8 @@ name = "frida-socket-demo"
 version = "0.1.0"
 dependencies = [
  "frida-gum",
+ "libc",
+ "socket2",
  "tokio",
  "windows-sys 0.61.2",
 ]

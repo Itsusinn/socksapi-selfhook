@@ -1,7 +1,13 @@
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
 use std::{
     env, io,
     net::{Ipv4Addr, SocketAddrV4},
-    os::windows::io::AsRawSocket,
     time::Duration,
 };
 
@@ -13,10 +19,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, UdpSocket},
     time::timeout,
-};
-use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, INVALID_SOCKET, IP_UNICAST_IF, IPPROTO_IP, SOCK_DGRAM, SOCK_STREAM, WSAGetLastError,
-    getsockopt, setsockopt,
 };
 
 const LIMIT: Duration = Duration::from_secs(4);
@@ -40,37 +42,27 @@ fn check_dns(query: &[u8], reply: &[u8]) -> io::Result<()> {
 }
 
 struct SocketHook {
-    index: u32,
+    settings: platform::Settings,
     // Only this current-thread demo creates sockets during the hook window.
     ipv4: bool,
-    events: Vec<(usize, io::Result<()>)>,
+    events: Vec<(platform::Handle, io::Result<()>)>,
 }
 
 impl InvocationListener for SocketHook {
     fn on_enter(&mut self, call: InvocationContext<'_>) {
-        self.ipv4 =
-            call.arg(0) as u16 == AF_INET && matches!(call.arg(1) as i32, SOCK_STREAM | SOCK_DGRAM);
+        self.ipv4 = platform::is_ipv4_socket(call.arg(0), call.arg(1));
     }
 
     fn on_leave(&mut self, call: InvocationContext<'_>) {
-        let socket = call.return_value();
-        if !self.ipv4 || socket == INVALID_SOCKET {
-            return;
+        if self.ipv4
+            && let Some(socket) = platform::returned_handle(call.return_value())
+        {
+            self.events.push((socket, self.settings.apply(socket)));
         }
-        let index = self.index.to_be_bytes();
-        // Winsock copies the four network-order bytes before returning.
-        let rc = unsafe { setsockopt(socket, IPPROTO_IP, IP_UNICAST_IF, index.as_ptr(), 4) };
-        let result = if rc == 0 { Ok(()) } else { Err(wsa_error()) };
-        self.events.push((socket, result));
     }
 }
-
-fn wsa_error() -> io::Error {
-    io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
-}
-
 impl SocketHook {
-    fn verify(&self, protocol: &str, socket: usize) -> io::Result<()> {
+    fn verify(&self, protocol: &str, socket: platform::Handle) -> io::Result<()> {
         let (_, result) = self
             .events
             .iter()
@@ -79,30 +71,10 @@ impl SocketHook {
         if let Err(error) = result {
             return Err(io::Error::other(format!("{protocol}: setsockopt: {error}")));
         }
-        let mut bytes = [0; 4];
-        let mut len = 4;
-        // The handle is still owned by Tokio and the buffer is four writable bytes.
-        if unsafe {
-            getsockopt(
-                socket,
-                IPPROTO_IP,
-                IP_UNICAST_IF,
-                bytes.as_mut_ptr(),
-                &mut len,
-            )
-        } != 0
-        {
-            return Err(wsa_error());
-        }
-        // Windows expects network order on set, but returns the index in host order.
-        let readback = u32::from_ne_bytes(bytes);
-        if len != 4 || readback != self.index {
-            return Err(io::Error::other(format!(
-                "{protocol}: expected {}, got {bytes:?} (len {len})",
-                self.index
-            )));
-        }
-        println!("{protocol}: socket={socket:#x} IP_UNICAST_IF={readback}");
+        println!(
+            "{protocol}: socket={socket:#x} {}",
+            self.settings.verify(socket)?
+        );
         Ok(())
     }
 }
@@ -111,37 +83,33 @@ impl SocketHook {
 async fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-    let (index, tcp_peer, udp_peer, peers) = match args.as_slice() {
-        [] => {
-            let listener = TcpListener::bind(local).await?;
-            let udp = UdpSocket::bind(local).await?;
-            (
-                0,
-                listener.local_addr()?,
-                udp.local_addr()?,
-                Some((listener, udp)),
-            )
-        }
-        [index, peer] => {
-            let index: u32 = index.parse().map_err(io::Error::other)?;
-            let addr = SocketAddrV4::new(peer.parse().map_err(io::Error::other)?, 53);
-            (index, addr.into(), addr.into(), None)
-        }
-        _ => {
-            return Err(io::Error::other(
-                "usage: frida-socket-demo [IF_INDEX DNS_SERVER_IPV4]",
-            ));
-        }
+    let (settings, dns_peer) = platform::Settings::parse(&args)?;
+    let (tcp_peer, udp_peer, peers) = if let Some(peer) = dns_peer {
+        let addr = SocketAddrV4::new(peer, 53);
+        (addr.into(), addr.into(), None)
+    } else {
+        let listener = TcpListener::bind(local).await?;
+        let udp = UdpSocket::bind(local).await?;
+        (
+            listener.local_addr()?,
+            udp.local_addr()?,
+            Some((listener, udp)),
+        )
     };
-
     let gum = Gum::obtain();
     let create = Process::obtain(&gum)
-        .find_module_by_name("ws2_32.dll")
-        .and_then(|dll| dll.find_export_by_name("WSASocketW"))
-        .ok_or_else(|| io::Error::other("WSASocketW export not found"))?;
+        .find_module_by_name(platform::MODULE)
+        .and_then(|module| module.find_export_by_name(platform::FUNCTION))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "{}!{} export not found",
+                platform::MODULE,
+                platform::FUNCTION
+            ))
+        })?;
     let mut interceptor = Interceptor::obtain(&gum);
     let mut observed = SocketHook {
-        index,
+        settings,
         ipv4: false,
         events: Vec::new(),
     };
@@ -152,8 +120,8 @@ async fn main() -> io::Result<()> {
     let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await;
     interceptor.detach(hook);
     let (tcp, udp) = (tcp?, udp?);
-    observed.verify("TCP", tcp.as_raw_socket() as usize)?;
-    observed.verify("UDP", udp.as_raw_socket() as usize)?;
+    observed.verify("TCP", platform::handle(&tcp))?;
+    observed.verify("UDP", platform::handle(&udp))?;
 
     let dns = peers.is_none();
     let mut query = DNS_QUERY.to_vec();
