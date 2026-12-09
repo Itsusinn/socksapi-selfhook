@@ -1,6 +1,50 @@
 # socksapi-selfhook
 
-这个 Rust demo 用 Frida Gum 拦截本进程内 Tokio 创建 IPv4 TCP 和 UDP socket 的调用。Windows 通过 `IP_UNICAST_IF` 指定出站接口，Linux 通过 `SO_MARK` 参与策略路由，通过 `SO_BINDTODEVICE` 绑定网卡。两端都在联网前核对 hook 捕获的句柄，并从 Tokio 的 socket 读回选项。
+`socksapi-selfhook` 是一个同步 Rust 库，可为当前进程中新建的 IPv4 TCP 和 UDP socket 设置出站接口或路由标记。即使 socket 由第三方 crate 在后台线程创建，调用方也可以通过一个 guard 管理 hook。库本身无需 Tokio，workspace 中的 `frida-socket-demo` 使用 Tokio 验证 TCP 和 UDP 流量。
+
+## 作为库接入
+
+如果两个项目目录相邻，在消费方的 `Cargo.toml` 中加入依赖。
+
+```toml
+[dependencies]
+socksapi-selfhook = { path = "../socksapi-selfhook" }
+```
+
+在启动需要指定出口的网络组件前安装 hook。下面用标准库创建 socket，工作线程返回后卸载 hook。
+
+```rust
+use socksapi_selfhook::{SocketHook, SocketOptions};
+use std::{io, net::UdpSocket, thread};
+
+fn main() -> io::Result<()> {
+    let options = SocketOptions::default();
+    let guard = SocketHook::install(options)?;
+    let worker = thread::spawn(|| UdpSocket::bind(("127.0.0.1", 0)));
+    let socket = worker.join().expect("socket worker panicked")?;
+    drop(guard);
+    println!("{}", socket.local_addr()?);
+    Ok(())
+}
+```
+
+Linux 的 `SocketOptions` 提供 `mark: Option<u32>` 和 `device: Option<String>`，默认均省略。Windows 使用 `index: u32` 指定 IPv4 出站接口，默认值 0 表示系统选路。
+
+Windows x64 MSVC 的预构建 Gum devkit 使用静态 CRT。请在**消费方**的 `.cargo/config.toml` 配置构建目标和运行库。作为依赖引用此仓库时，Cargo 不会继承仓库内的配置。
+
+```toml
+[build]
+target = "host-tuple"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+```
+
+Hook 覆盖本进程经过 `libc.so.6!socket`（Linux glibc）或 `ws2_32.dll!WSASocketW`（Windows）的新建 IPv4 流式和数据报 socket。同一份库同时只允许一个 guard，重复安装返回 `AlreadyExists`。设置选项失败时，hook 关闭新句柄，创建方收到操作系统错误。需观测命中时，可用 `SocketHook::install_observed(options, sender)` 将成功配置的原始句柄发送到 `std::sync::mpsc::channel()`。句柄可能被复用，接收方不拥有它。长时间观测时需持续消费消息。
+
+guard 析构时卸载监听器，已创建的 socket 保留选项。需要确保某批 socket 全部应用配置时，先等待创建完成再释放 guard。Gum 运行时在首次安装时初始化，保留至进程退出。
+
+[独立消费示例](consumer/src/main.rs) 只依赖标准库和本库。运行 `cargo run --locked -p socket-hook-consumer` 可验证多线程创建、选项读回、错误传播和卸载。Windows 可追加 `-- <接口索引>`，Linux 可追加 `-- <网卡名>`。
 
 ## Windows 运行方式
 
@@ -36,9 +80,9 @@ cargo run --locked -- $ifIndex $dns
 
 ## Windows hook 的位置
 
-[Windows 实现](src/windows.rs) 在 `WSASocketW` 入口筛选 IPv4 流式和数据报 socket，在返回回调中调用 `setsockopt(IP_UNICAST_IF)`。接口索引按网络字节序写入，在测试主机上按主机字节序读回。
+[Windows 实现](src/windows.rs) 在 `WSASocketW` 入口筛选 IPv4 流式和数据报 socket，在匹配调用的返回回调中调用 `setsockopt(IP_UNICAST_IF)`。接口索引按网络字节序写入，在测试主机上按主机字节序读回。
 
-两个客户端 socket 创建后，程序卸下 hook，把捕获的句柄与 Tokio 的原始句柄逐一核对，并通过 `getsockopt` 验证设置，然后才调用 `connect` 和发送数据。本例的覆盖范围是本进程中经过该 Winsock 入口的调用，监听器按单线程顺序创建 socket 的场景编写。
+两个客户端 socket 创建后，程序卸下 hook，把捕获的句柄与 Tokio 的原始句柄逐一核对，并通过 `getsockopt` 验证设置，然后才调用 `connect` 和发送数据。本例的覆盖范围是本进程中经过该 Winsock 入口的调用，demo 使用单线程 Tokio，库也支持其他线程并发创建 socket。
 
 ## Linux 运行方式
 
@@ -74,16 +118,16 @@ sudo python3 tests/linux_routing.py "target/$host/debug/frida-socket-demo"
 
 ## 状态转换与验证
 
-[CLI 入口](src/main.rs) 依次准备目标、创建并核验客户端、执行探测。下表列出每个阶段持有的状态，以及允许进入下一阶段的条件。
+[CLI 入口](demo/src/main.rs) 依次准备目标、创建并核验客户端、执行探测。下表列出每个阶段持有的状态，以及允许进入下一阶段的条件。
 
 | 环节 | 转换与约束 |
 | --- | --- |
-| [Linux 参数](src/linux.rs) / [Windows 参数](src/windows.rs) | 解析成功后得到平台设置和可选 DNS 目标。Linux 选项用 `Option` 区分省略和显式零，每个选项只接受一次。参数错误在创建 socket 前返回。 |
-| [目标准备](src/probe.rs) | `PreparedProbe::Echo` 持有已绑定、尚未启动回显任务的两个服务端，`Dns` 持有目标地址。一次探测消费一个准备好的目标和一组 `VerifiedClients`。 |
-| [Hook 生命周期](src/hook.rs) | attach 成功后由 `AttachedHook` 持有监听器，同时借用观察器。创建客户端的作用域结束时先 detach，包括提前返回和 future 取消。 |
-| [单次 socket 调用](src/hook.rs) | 进入时把 `Configure` 或 `Ignore` 压栈，返回时弹出对应决定。只有需配置且创建成功的句柄才会记录选项写入结果。此配对用于单线程创建路径。 |
-| [客户端核验](src/hook.rs) | 按 Tokio 句柄检查最近一次设置结果并读回选项。缺少记录、设置失败或读回不符都会在发包前退出。TCP、UDP 都通过后才生成 `VerifiedClients`。 |
-| [协议探测](src/probe.rs) | 两种传输并发执行连接、发送、接收和验证。TCP 使用连接后返回的流，DNS over TCP 先读长度再读消息。每种传输独立进入成功、错误或四秒超时状态。程序依次报告 TCP 和 UDP，两者均成功才以零退出。 |
+| [平台参数](demo/src/main.rs) | 解析成功后得到平台设置和可选 DNS 目标。Linux 选项用 `Option` 区分省略和显式零，每个选项只接受一次。安装 hook 时校验网卡名。 |
+| [目标准备](demo/src/probe.rs) | `PreparedProbe::Echo` 持有已绑定、尚未启动回显任务的两个服务端，`Dns` 持有目标地址。一次探测消费一个准备好的目标和一组 `VerifiedClients`。 |
+| [Hook 生命周期](src/hook.rs) | 安装成功后由 `SocketHook` 持有原生监听器引用，Gum 管理回调状态的生命周期。正常返回、提前退出和 future 取消均通过 Drop 卸载。 |
+| [单次 socket 调用](src/hook.rs) | 进入时在 Gum 为本次调用分配的存储中记录筛选结果，返回时只处理匹配且创建成功的 socket。 |
+| [客户端核验](demo/src/main.rs) | 按 Tokio 句柄核对成功通知并读回选项。缺少记录、设置失败或读回不符都会在发包前退出。TCP、UDP 都通过后才生成 `VerifiedClients`。 |
+| [协议探测](demo/src/probe.rs) | 两种传输并发执行连接、发送、接收和验证。TCP 使用连接后返回的流，DNS over TCP 先读长度再读消息。每种传输独立进入成功、错误或四秒超时状态。程序依次报告 TCP 和 UDP，两者均成功才以零退出。 |
 | [Linux 实验](tests/linux_routing.py) | 两进程按 `Ready.NAMESPACE → Ready.LINKS → Ready.DNS` 握手。每轮按客户端事务 ID 收齐 TCP 和 UDP 的 `CapturedQuery` 后核对接口。策略规则在第二轮后安装并保留到结束；客户端超时会被终止并回收。 |
 
-运行 `cargo test --locked` 可检查回调配对和取消时卸载监听器。验证真实流量路径使用上面的六组双链路实验。
+运行 `cargo test --workspace --locked` 可检查多线程句柄匹配、设置失败和取消时卸载监听器。验证真实流量路径使用上面的六组双链路实验。

@@ -1,83 +1,106 @@
-use std::{io, marker::PhantomData, net::Ipv4Addr};
-
-use frida_gum::{
-    Gum, Process,
-    interceptor::{Interceptor, InvocationContext, InvocationListener, Listener},
+use crate::{SocketHandle, SocketOptions, platform};
+use frida_gum::{Gum, Process};
+use frida_gum_sys as gum;
+use std::{
+    ffi::c_void,
+    io, ptr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
 };
-use tokio::net::{TcpSocket, UdpSocket};
 
-use crate::platform;
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+// A detached listener's last native reference may be released after Drop returns.
+static GUM: OnceLock<Gum> = OnceLock::new();
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SocketCall {
-    Ignore,
-    Configure,
+struct Observer {
+    options: SocketOptions,
+    events: Option<Sender<SocketHandle>>,
 }
 
-impl SocketCall {
-    fn classify(domain: usize, kind: usize) -> Self {
-        if platform::is_ipv4_socket(domain, kind) {
-            Self::Configure
-        } else {
-            Self::Ignore
+unsafe extern "C" fn release(data: *mut c_void) {
+    // The native listener owns exactly one Box until its final reference is gone.
+    drop(unsafe { Box::from_raw(data.cast::<Observer>()) });
+}
+
+unsafe fn invocation_flag(ctx: *mut gum::GumInvocationContext) -> *mut u8 {
+    // Gum provides at least one byte private to this listener and invocation.
+    unsafe { gum::gum_invocation_context_get_listener_invocation_data(ctx, 1).cast() }
+}
+
+unsafe extern "C" fn on_enter(ctx: *mut gum::GumInvocationContext, _: *mut c_void) {
+    unsafe {
+        let domain = gum::gum_invocation_context_get_nth_argument(ctx, 0) as usize;
+        let kind = gum::gum_invocation_context_get_nth_argument(ctx, 1) as usize;
+        invocation_flag(ctx).write(u8::from(platform::is_ipv4_socket(domain, kind)));
+    }
+}
+
+unsafe extern "C" fn on_leave(ctx: *mut gum::GumInvocationContext, data: *mut c_void) {
+    // The native listener keeps this immutable state alive across all callback threads.
+    let observer = unsafe { &*data.cast::<Observer>() };
+    if unsafe { invocation_flag(ctx).read() } != 1 {
+        return;
+    }
+    let value = unsafe { gum::gum_invocation_context_get_return_value(ctx) } as usize;
+    let Some(handle) = platform::returned_handle(value) else {
+        return;
+    };
+    if let Err(error) = observer.options.apply(handle) {
+        platform::discard(handle);
+        unsafe {
+            gum::gum_invocation_context_replace_return_value(ctx, usize::MAX as *mut c_void);
+            (*ctx).system_error = error.raw_os_error().unwrap_or(platform::INVALID_ARGUMENT);
         }
+    } else if let Some(events) = &observer.events {
+        let _ = events.send(handle);
     }
 }
 
-struct SocketHook {
-    settings: platform::Settings,
-    // The current-thread demo pairs returns with entries in call-stack order.
-    calls: Vec<SocketCall>,
-    events: Vec<(platform::Handle, io::Result<()>)>,
+/// A process-wide guard. Dropping it detaches the socket creation hook.
+/// Keep it alive until all socket creations requiring these options have finished.
+#[must_use = "dropping the guard detaches the socket hook"]
+pub struct SocketHook {
+    interceptor: *mut gum::GumInterceptor,
+    listener: *mut gum::GumInvocationListener,
 }
 
-impl InvocationListener for SocketHook {
-    fn on_enter(&mut self, call: InvocationContext<'_>) {
-        self.calls
-            .push(SocketCall::classify(call.arg(0), call.arg(1)));
-    }
-
-    fn on_leave(&mut self, call: InvocationContext<'_>) {
-        self.returned(call.return_value());
-    }
-}
-
-// Gum keeps a pointer to the observer. Its borrow must outlive native attachment,
-// including when the future creating the UDP client is dropped at an await point.
-struct AttachedHook<'observer> {
-    interceptor: Interceptor,
-    listener: Option<Listener>,
-    observer: PhantomData<&'observer mut SocketHook>,
-}
-
-impl Drop for AttachedHook<'_> {
-    fn drop(&mut self) {
-        if let Some(listener) = self.listener.take() {
-            self.interceptor.detach(listener);
-        }
-    }
-}
+// Gum permits detachment on another thread. Only Drop accesses the native
+// references after installation, and callbacks never borrow the Rust guard.
+unsafe impl Send for SocketHook {}
+unsafe impl Sync for SocketHook {}
 
 impl SocketHook {
-    fn new(settings: platform::Settings) -> Self {
-        Self {
-            settings,
-            calls: Vec::new(),
-            events: Vec::new(),
-        }
+    /// Configure new IPv4 stream/datagram sockets created through the platform entry
+    /// point on any thread. An option failure closes the new socket and returns the
+    /// OS error to its creator. A second active installation returns AlreadyExists.
+    pub fn install(options: SocketOptions) -> io::Result<Self> {
+        Self::attach(Observer {
+            options,
+            events: None,
+        })
     }
 
-    fn returned(&mut self, value: usize) {
-        if self.calls.pop() == Some(SocketCall::Configure)
-            && let Some(socket) = platform::returned_handle(value)
-        {
-            self.events.push((socket, self.settings.apply(socket)));
-        }
+    /// Also report successfully configured raw handles. Drain the channel during long-lived
+    /// installations. A disconnected receiver disables delivery. The receiver does not own
+    /// the reported handles.
+    pub fn install_observed(
+        options: SocketOptions,
+        events: Sender<SocketHandle>,
+    ) -> io::Result<Self> {
+        Self::attach(Observer {
+            options,
+            events: Some(events),
+        })
     }
 
-    fn attach(&mut self) -> io::Result<AttachedHook<'_>> {
-        let gum = Gum::obtain();
-        let create = Process::obtain(&gum)
+    fn attach(observer: Observer) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        observer.options.validate()?;
+        let runtime = GUM.get_or_init(Gum::obtain);
+        let target = Process::obtain(runtime)
             .find_module_by_name(platform::MODULE)
             .and_then(|module| module.find_export_by_name(platform::FUNCTION))
             .ok_or_else(|| {
@@ -87,107 +110,52 @@ impl SocketHook {
                     platform::FUNCTION
                 ))
             })?;
-        let mut interceptor = Interceptor::obtain(&gum);
-        let listener = interceptor
-            .attach(create, self)
-            .map_err(|err| io::Error::other(err.to_string()))?;
-        Ok(AttachedHook {
-            interceptor,
-            listener: Some(listener),
-            observer: PhantomData,
-        })
-    }
-
-    fn verify(&self, protocol: &str, socket: &impl platform::AsSocket) -> io::Result<()> {
-        let handle = platform::handle(socket);
-        let (_, result) = self
-            .events
-            .iter()
-            .rev() // A released native handle can be reused by a later creation.
-            .find(|(seen, _)| *seen == handle)
-            .ok_or_else(|| io::Error::other(format!("{protocol}: hook missed {handle:#x}")))?;
-        if let Err(error) = result {
-            return Err(io::Error::other(format!("{protocol}: setsockopt: {error}")));
+        if INSTALLED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "socket hook already installed",
+            ));
         }
-        println!(
-            "{protocol}: socket={handle:#x} {}",
-            self.settings.verify(socket)?
-        );
-        Ok(())
-    }
-}
-
-pub(super) struct VerifiedClients {
-    tcp: TcpSocket,
-    udp: UdpSocket,
-}
-
-impl VerifiedClients {
-    pub(super) async fn create(settings: platform::Settings) -> io::Result<Self> {
-        let mut observed = SocketHook::new(settings);
-        let (tcp, udp) = {
-            let _attached = observed.attach()?;
-            let tcp = TcpSocket::new_v4();
-            let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await;
-            (tcp?, udp?)
-        };
-        observed.verify("TCP", &tcp)?;
-        observed.verify("UDP", &udp)?;
-        Ok(Self { tcp, udp })
-    }
-
-    pub(super) fn into_sockets(self) -> (TcpSocket, UdpSocket) {
-        (self.tcp, self.udp)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Keep the native attachment and all test socket creation on this one thread.
-    #[tokio::test(flavor = "current_thread")]
-    async fn pairs_returns_and_detaches_on_cancellation() -> io::Result<()> {
-        let (settings, _) = platform::Settings::parse(Vec::new())?;
-        let mut hook = SocketHook::new(settings);
-        let live = TcpSocket::new_v4()?;
-        let handle = platform::handle(&live);
-        hook.calls
-            .extend([SocketCall::Configure, SocketCall::Ignore]);
-        hook.returned(handle as usize);
-        assert!(hook.events.is_empty());
-        hook.returned(handle as usize);
-        hook.verify("TCP", &live)?;
-        hook.calls.push(SocketCall::Configure);
-        hook.returned(usize::MAX);
-        assert_eq!(hook.events.len(), 1);
-        assert!(hook.calls.is_empty());
-
-        // A later observation for the same handle supersedes the old success.
-        hook.events
-            .push((handle, Err(io::Error::other("set failed"))));
-        assert_eq!(
-            hook.verify("TCP", &live).unwrap_err().to_string(),
-            "TCP: setsockopt: set failed"
-        );
-        let before_attach = hook.events.len();
-        let interrupted = async {
-            let _active = hook.attach()?;
-            let _client = TcpSocket::new_v4()?;
-            std::future::pending::<io::Result<()>>().await
-        };
-        tokio::select! {
-            biased;
-            result = interrupted => return result,
-            () = std::future::ready(()) => {}
+        // The listener owns the observer on both success and failure. Gum retains
+        // the listener for outstanding callbacks when detaching.
+        unsafe {
+            let interceptor = gum::gum_interceptor_obtain();
+            let listener = gum::gum_make_call_listener(
+                Some(on_enter),
+                Some(on_leave),
+                Box::into_raw(Box::new(observer)).cast(),
+                Some(release),
+            );
+            let result =
+                gum::gum_interceptor_attach(interceptor, target.0, listener, ptr::null_mut(), 0);
+            if result != gum::GumAttachReturn_GUM_ATTACH_OK {
+                gum::g_object_unref(listener.cast());
+                gum::g_object_unref(interceptor.cast());
+                INSTALLED.store(false, Ordering::Release);
+                return Err(io::Error::other(format!(
+                    "could not attach to {}!{}: Gum status {result}",
+                    platform::MODULE,
+                    platform::FUNCTION
+                )));
+            }
+            Ok(Self {
+                interceptor,
+                listener,
+            })
         }
-        let count = hook.events.len();
-        assert!(
-            count > before_attach,
-            "expected a native callback before cancellation"
-        );
-        let _outside = TcpSocket::new_v4()?;
-        assert_eq!(hook.events.len(), count, "listener remained attached");
-        Ok(())
+    }
+}
+
+impl Drop for SocketHook {
+    fn drop(&mut self) {
+        unsafe {
+            gum::gum_interceptor_detach(self.interceptor, self.listener);
+            gum::g_object_unref(self.listener.cast());
+            gum::g_object_unref(self.interceptor.cast());
+        }
+        INSTALLED.store(false, Ordering::Release);
     }
 }

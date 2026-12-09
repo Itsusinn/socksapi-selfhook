@@ -1,10 +1,11 @@
-pub(super) use std::os::windows::io::AsSocket;
-use std::{io, net::Ipv4Addr, os::windows::io::AsRawSocket};
+pub use std::os::windows::io::AsSocket;
+use std::{io, os::windows::io::AsRawSocket};
 
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, INVALID_SOCKET, IP_UNICAST_IF, IPPROTO_IP, SOCK_DGRAM, SOCK_STREAM, WSAGetLastError,
-    getsockopt, setsockopt,
+    closesocket, getsockopt, setsockopt,
 };
+pub(crate) const INVALID_ARGUMENT: i32 = windows_sys::Win32::Networking::WinSock::WSAEINVAL;
 pub const MODULE: &str = "ws2_32.dll";
 pub const FUNCTION: &str = "WSASocketW";
 pub type Handle = usize;
@@ -21,41 +22,34 @@ pub fn returned_handle(value: usize) -> Option<Handle> {
     (value != INVALID_SOCKET).then_some(value)
 }
 
+pub(crate) fn discard(socket: Handle) {
+    // WSASocketW has not yet returned this socket to its caller.
+    unsafe { closesocket(socket) };
+}
+
 fn wsa_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }
 
-pub struct Settings {
-    index: u32,
+#[derive(Clone, Debug, Default)]
+pub struct SocketOptions {
+    /// Outbound IPv4 interface index. Zero selects the system default.
+    pub index: u32,
 }
 
-impl Settings {
-    pub fn parse(args: Vec<String>) -> io::Result<(Self, Option<Ipv4Addr>)> {
-        match args.as_slice() {
-            [] => Ok((Self { index: 0 }, None)),
-            [index, peer] => Ok((
-                Self {
-                    index: index.parse().map_err(io::Error::other)?,
-                },
-                Some(peer.parse().map_err(io::Error::other)?),
-            )),
-            _ => Err(io::Error::other(
-                "usage: frida-socket-demo [IF_INDEX DNS_SERVER_IPV4]",
-            )),
-        }
-    }
-
-    pub fn apply(&self, socket: Handle) -> io::Result<()> {
+impl SocketOptions {
+    pub(crate) fn apply(&self, socket: Handle) -> io::Result<()> {
         let index = self.index.to_be_bytes();
         // Winsock copies the four network-order bytes before returning.
         let rc = unsafe { setsockopt(socket, IPPROTO_IP, IP_UNICAST_IF, index.as_ptr(), 4) };
         if rc == 0 { Ok(()) } else { Err(wsa_error()) }
     }
 
+    /// Read back the socket options and check them against the requested values.
     pub fn verify(&self, socket: &impl AsSocket) -> io::Result<String> {
         let mut bytes = [0; 4];
         let mut len = 4;
-        // The handle is still owned by Tokio and the buffer is four writable bytes.
+        // The caller still owns the socket and the buffer is four writable bytes.
         if unsafe {
             getsockopt(
                 handle(socket),

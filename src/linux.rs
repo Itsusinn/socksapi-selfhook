@@ -1,12 +1,12 @@
 use std::{
     io,
-    net::Ipv4Addr,
     os::fd::{AsRawFd, BorrowedFd, RawFd},
 };
 
 use socket2::SockRef;
-pub(super) use std::os::fd::AsFd as AsSocket;
+pub use std::os::fd::AsFd as AsSocket;
 
+pub(crate) const INVALID_ARGUMENT: i32 = libc::EINVAL;
 pub const MODULE: &str = "libc.so.6";
 pub const FUNCTION: &str = "socket";
 pub type Handle = RawFd;
@@ -20,63 +20,51 @@ pub fn is_ipv4_socket(domain: usize, kind: usize) -> bool {
     domain as i32 == libc::AF_INET && matches!(kind, libc::SOCK_STREAM | libc::SOCK_DGRAM)
 }
 
+pub(crate) fn discard(fd: Handle) {
+    // The descriptor is still owned by the socket creation call.
+    unsafe { libc::close(fd) };
+}
+
 pub fn returned_handle(value: usize) -> Option<Handle> {
     let fd = value as RawFd;
     (fd >= 0).then_some(fd)
 }
 
-#[derive(Default)]
-pub struct Settings {
-    mark: Option<u32>,
-    device: Option<String>,
+#[derive(Clone, Debug, Default)]
+pub struct SocketOptions {
+    /// Optional SO_MARK value for policy routing.
+    pub mark: Option<u32>,
+    /// Optional interface name for SO_BINDTODEVICE.
+    pub device: Option<String>,
 }
 
-impl Settings {
-    pub fn parse(args: Vec<String>) -> io::Result<(Self, Option<Ipv4Addr>)> {
-        let usage = "usage: frida-socket-demo [--mark NUMBER] [--device IFNAME] [--dns IPV4]";
-        let mut settings = Self::default();
-        let mut dns = None;
-        let mut args = args.into_iter();
-        while let Some(flag) = args.next() {
-            let value = args.next().ok_or_else(|| io::Error::other(usage))?;
-            match flag.as_str() {
-                "--mark" if settings.mark.is_none() => {
-                    let mark = match value.strip_prefix("0x") {
-                        Some(hex) => u32::from_str_radix(hex, 16),
-                        None => value.parse(),
-                    };
-                    settings.mark = Some(mark.map_err(io::Error::other)?);
-                }
-                "--device" if settings.device.is_none() => {
-                    if value.is_empty() || value.len() >= libc::IFNAMSIZ {
-                        return Err(io::Error::other("invalid network interface name length"));
-                    }
-                    settings.device = Some(value);
-                }
-                "--dns" if dns.is_none() => dns = Some(value.parse().map_err(io::Error::other)?),
-                _ => return Err(io::Error::other(usage)),
-            }
-        }
-        Ok((settings, dns))
-    }
-
-    pub fn apply(&self, fd: Handle) -> io::Result<()> {
-        // socket() has succeeded and its caller has not yet received the fd.
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        let socket = SockRef::from(&fd);
-        if let Some(mark) = self.mark {
-            socket
-                .set_mark(mark)
-                .map_err(|e| io::Error::other(format!("SO_MARK: {e}")))?;
-        }
-        if let Some(device) = &self.device {
-            socket
-                .bind_device(Some(device.as_bytes()))
-                .map_err(|e| io::Error::other(format!("SO_BINDTODEVICE {device}: {e}")))?;
+impl SocketOptions {
+    pub(crate) fn validate(&self) -> io::Result<()> {
+        if self.device.as_ref().is_some_and(|name| {
+            name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid network interface name",
+            ));
         }
         Ok(())
     }
 
+    pub(crate) fn apply(&self, fd: Handle) -> io::Result<()> {
+        // socket() has succeeded and its caller has not yet received the fd.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let socket = SockRef::from(&fd);
+        if let Some(mark) = self.mark {
+            socket.set_mark(mark)?;
+        }
+        if let Some(device) = &self.device {
+            socket.bind_device(Some(device.as_bytes()))?;
+        }
+        Ok(())
+    }
+
+    /// Read back the socket options and check them against the requested values.
     pub fn verify(&self, socket: &impl AsSocket) -> io::Result<String> {
         let socket = SockRef::from(socket);
         let mark = socket.mark()?;

@@ -1,12 +1,17 @@
+[workspace]
+members = ["demo", "consumer"]
+default-members = [".", "demo"]
+resolver = "3"
+
 [package]
-name = "frida-socket-demo"
+name = "socksapi-selfhook"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-frida-gum = { version = "0.17.2", features = ["auto-download", "invocation-listener"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+frida-gum = { version = "0.17.2", features = ["auto-download"] }
+frida-gum-sys = { version = "0.17.2", features = ["auto-download"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

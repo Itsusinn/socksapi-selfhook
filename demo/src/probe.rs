@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use crate::hook::VerifiedClients;
+use crate::VerifiedClients;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, UdpSocket},
@@ -68,7 +68,7 @@ impl PreparedProbe {
                 udp_peer,
             } => (Probe::start_echo(listener, server), tcp_peer, udp_peer),
         };
-        let (tcp, udp) = clients.into_sockets();
+        let VerifiedClients { tcp, udp } = clients;
         probe.run(tcp, tcp_peer, udp, udp_peer).await
     }
 }
