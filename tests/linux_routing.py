@@ -1,5 +1,7 @@
 """Run as root with Python 3.12+, iproute2 and the built Linux demo as argv[1]."""
 
+from dataclasses import dataclass
+from enum import Enum, auto
 import multiprocessing
 import os
 from pathlib import Path
@@ -13,6 +15,19 @@ import sys
 DNS = "203.0.113.53"
 QUESTION = b"\x07example\x03com\0\0\x01\0\x01"
 LINKS = (("pathA", "peerA", "192.0.2"), ("pathB", "peerB", "198.51.100"))
+
+
+class Ready(Enum):
+    NAMESPACE = auto()
+    LINKS = auto()
+    DNS = auto()
+
+
+@dataclass(frozen=True)
+class CapturedQuery:
+    txid: int
+    protocol: str
+    interface: str
 
 
 def ip(*args):
@@ -45,13 +60,14 @@ def observe(capture, reports):
         return
     if packet[start + 12:] == QUESTION:
         txid = int.from_bytes(packet[start:start + 2], "big")
-        reports.send((txid, protocol, addr[0]))
+        reports.send(CapturedQuery(txid, protocol, addr[0]))
 
 
 def peer(reports):
     os.unshare(os.CLONE_NEWNET)
-    reports.send("namespace ready")
-    reports.recv()  # Client has placed both veth peers here.
+    reports.send(Ready.NAMESPACE)
+    if reports.recv() is not Ready.LINKS:
+        raise RuntimeError("expected client to place both veth peers")
     ip("link", "set", "lo", "up")
     ip("addr", "add", DNS + "/32", "dev", "lo")
     for _, name, subnet in LINKS:
@@ -66,7 +82,7 @@ def peer(reports):
         udp.bind((DNS, 53))
         for sock in (tcp, udp, capture):
             selector.register(sock, selectors.EVENT_READ)
-        reports.send("DNS ready")
+        reports.send(Ready.DNS)
         while True:
             for key, _ in selector.select():
                 if key.fileobj is capture:
@@ -92,13 +108,20 @@ def receive(reports):
 def run_case(binary, reports, label, expected, *args):
     print(f"\n{label}", flush=True)
     with subprocess.Popen([binary, "--dns", DNS, *args]) as client:
-        if client.wait(timeout=10) != 0:
+        try:
+            status = client.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            client.kill()  # Popen.__exit__ reaps the child before leaving this case.
+            raise
+        if status != 0:
             raise RuntimeError("client failed")
         arrivals = {}
-        while len(arrivals) < 2:
-            txid, protocol, interface = receive(reports)
-            if txid == (client.pid & 0xFFFF):
-                arrivals[protocol] = interface
+        while "TCP" not in arrivals or "UDP" not in arrivals:
+            query = receive(reports)
+            if not isinstance(query, CapturedQuery):
+                raise RuntimeError(f"expected a captured query, got {query!r}")
+            if query.txid == (client.pid & 0xFFFF):
+                arrivals[query.protocol] = query.interface
         print(f"captured TCP={arrivals['TCP']} UDP={arrivals['UDP']}", flush=True)
         if arrivals != {"TCP": expected, "UDP": expected}:
             raise RuntimeError(f"expected both DNS queries on {expected}")
@@ -113,15 +136,15 @@ def main(binary):
     server.start()
     child.close()
     try:
-        if receive(reports) != "namespace ready":
+        if receive(reports) is not Ready.NAMESPACE:
             raise RuntimeError("peer did not initialize its namespace")
         ip("link", "set", "lo", "up")
         for name, other, subnet in LINKS:
             ip("link", "add", name, "type", "veth", "peer", "name", other, "netns", str(server.pid))
             ip("addr", "add", subnet + ".1/30", "dev", name)
             ip("link", "set", name, "up")
-        reports.send("links ready")
-        if receive(reports) != "DNS ready":
+        reports.send(Ready.LINKS)
+        if receive(reports) is not Ready.DNS:
             raise RuntimeError("peer did not initialize its sockets")
         # Allow replies from the same DNS address to arrive on either link.
         Path("/proc/sys/net/ipv4/conf/all/rp_filter").write_text("2\n")

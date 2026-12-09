@@ -71,3 +71,19 @@ sudo python3 tests/linux_routing.py "target/$host/debug/frida-socket-demo"
 | 恢复默认，两个选项均省略 | 同上 | A / A |
 
 六组 TCP 和 UDP 查询都收到有效 DNS 响应。客户端退出后，实验创建的命名空间、路由和接口随脚本结束释放。
+
+## 状态转换与验证
+
+[CLI 入口](src/main.rs) 依次准备目标、创建并核验客户端、执行探测。下表列出每个阶段持有的状态，以及允许进入下一阶段的条件。
+
+| 环节 | 转换与约束 |
+| --- | --- |
+| [Linux 参数](src/linux.rs) / [Windows 参数](src/windows.rs) | 解析成功后得到平台设置和可选 DNS 目标。Linux 选项用 `Option` 区分省略和显式零，每个选项只接受一次。参数错误在创建 socket 前返回。 |
+| [目标准备](src/probe.rs) | `PreparedProbe::Echo` 持有已绑定、尚未启动回显任务的两个服务端，`Dns` 持有目标地址。一次探测消费一个准备好的目标和一组 `VerifiedClients`。 |
+| [Hook 生命周期](src/hook.rs) | attach 成功后由 `AttachedHook` 持有监听器，同时借用观察器。创建客户端的作用域结束时先 detach，包括提前返回和 future 取消。 |
+| [单次 socket 调用](src/hook.rs) | 进入时把 `Configure` 或 `Ignore` 压栈，返回时弹出对应决定。只有需配置且创建成功的句柄才会记录选项写入结果。此配对用于单线程创建路径。 |
+| [客户端核验](src/hook.rs) | 按 Tokio 句柄检查最近一次设置结果并读回选项。缺少记录、设置失败或读回不符都会在发包前退出。TCP、UDP 都通过后才生成 `VerifiedClients`。 |
+| [协议探测](src/probe.rs) | 两种传输并发执行连接、发送、接收和验证。TCP 使用连接后返回的流，DNS over TCP 先读长度再读消息。每种传输独立进入成功、错误或四秒超时状态。程序依次报告 TCP 和 UDP，两者均成功才以零退出。 |
+| [Linux 实验](tests/linux_routing.py) | 两进程按 `Ready.NAMESPACE → Ready.LINKS → Ready.DNS` 握手。每轮按客户端事务 ID 收齐 TCP 和 UDP 的 `CapturedQuery` 后核对接口。策略规则在第二轮后安装并保留到结束；客户端超时会被终止并回收。 |
+
+运行 `cargo test --locked` 可检查回调配对和取消时卸载监听器。验证真实流量路径使用上面的六组双链路实验。

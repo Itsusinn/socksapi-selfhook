@@ -1,5 +1,10 @@
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    time::Duration,
+};
 
+use crate::hook::VerifiedClients;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, UdpSocket},
@@ -26,19 +31,61 @@ fn check_dns(query: &[u8], reply: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) enum Probe {
+/// Local peers are bound before hooking, and only start serving after verification.
+pub(super) enum PreparedProbe {
+    Dns(SocketAddr),
+    Echo {
+        listener: TcpListener,
+        server: UdpSocket,
+        tcp_peer: SocketAddr,
+        udp_peer: SocketAddr,
+    },
+}
+
+impl PreparedProbe {
+    pub(super) async fn prepare(dns: Option<Ipv4Addr>) -> io::Result<Self> {
+        if let Some(ip) = dns {
+            return Ok(Self::Dns(SocketAddrV4::new(ip, 53).into()));
+        }
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let listener = TcpListener::bind(local).await?;
+        let server = UdpSocket::bind(local).await?;
+        Ok(Self::Echo {
+            tcp_peer: listener.local_addr()?,
+            udp_peer: server.local_addr()?,
+            listener,
+            server,
+        })
+    }
+
+    pub(super) async fn run(self, clients: VerifiedClients) -> io::Result<()> {
+        let (probe, tcp_peer, udp_peer) = match self {
+            Self::Dns(peer) => (Probe::dns(), peer, peer),
+            Self::Echo {
+                listener,
+                server,
+                tcp_peer,
+                udp_peer,
+            } => (Probe::start_echo(listener, server), tcp_peer, udp_peer),
+        };
+        let (tcp, udp) = clients.into_sockets();
+        probe.run(tcp, tcp_peer, udp, udp_peer).await
+    }
+}
+
+enum Probe {
     Echo,
     Dns([u8; DNS_QUERY.len()]),
 }
 
 impl Probe {
-    pub(super) fn dns() -> Self {
+    fn dns() -> Self {
         let mut query = *DNS_QUERY;
         query[..2].copy_from_slice(&(std::process::id() as u16).to_be_bytes());
         Self::Dns(query)
     }
 
-    pub(super) fn start_echo(listener: TcpListener, peer: UdpSocket) -> Self {
+    fn start_echo(listener: TcpListener, peer: UdpSocket) -> Self {
         tokio::spawn(async move {
             let (mut conn, _) = listener.accept().await?;
             let mut buf = [0; TCP_DATA.len()];
@@ -94,7 +141,7 @@ impl Probe {
         socket.local_addr()
     }
 
-    pub(super) async fn run(
+    async fn run(
         &self,
         tcp: TcpSocket,
         tcp_peer: SocketAddr,
@@ -109,17 +156,21 @@ impl Probe {
             Self::Echo => "echo",
             Self::Dns(_) => "DNS response",
         };
-        let mut success = true;
-        for (protocol, peer, result) in [("TCP", tcp_peer, tcp), ("UDP", udp_peer, udp)] {
-            match result.map_err(io::Error::from).and_then(|r| r) {
-                Ok(src) => println!("{protocol}: {src} -> {peer} {label} OK"),
-                Err(err) => {
-                    eprintln!("{protocol}: {peer}: {err}");
-                    success = false;
+        // Report both terminal outcomes even when TCP fails first.
+        let [tcp_ok, udp_ok] =
+            [("TCP", tcp_peer, tcp), ("UDP", udp_peer, udp)].map(|(protocol, peer, result)| {
+                match result.map_err(io::Error::from).and_then(|r| r) {
+                    Ok(src) => {
+                        println!("{protocol}: {src} -> {peer} {label} OK");
+                        true
+                    }
+                    Err(err) => {
+                        eprintln!("{protocol}: {peer}: {err}");
+                        false
+                    }
                 }
-            }
-        }
-        if success {
+            });
+        if tcp_ok && udp_ok {
             Ok(())
         } else {
             Err(io::Error::other("traffic check failed"))
