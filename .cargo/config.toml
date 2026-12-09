@@ -1,0 +1,6 @@
+# The prebuilt Frida Gum Windows x64 devkit uses the static MSVC runtime.
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

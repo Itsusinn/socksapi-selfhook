@@ -1,0 +1,10 @@
+[package]
+name = "frida-socket-demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+frida-gum = { version = "0.17.2", features = ["auto-download", "invocation-listener"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
